@@ -117,6 +117,35 @@ class WindowManager:
             logging.error(f"窗口控制：强制激活窗口时抛出未知异常 - {e}")
             return False
 
+    def restore_without_activating(self):
+        """
+        将最小化的微信窗口恢复显示，但**不抢占前台焦点**（隐身模式专用）。
+
+        最小化的窗口在物理上没有可采集的表面（WGC/PrintWindow/mss 都拿不到内容），
+        因此隐身扫描前若发现窗口被最小化，必须先恢复它——但用 SW_SHOWNOACTIVATE
+        恢复，不会打断用户当前正在操作的窗口。
+        :return: True 表示窗口当前可采集（本就没最小化，或已成功恢复）
+        """
+        if not self.window:
+            if not self.find_window():
+                return False
+        try:
+            if not self.window.isMinimized:
+                return True  # 没最小化，无需处理
+
+            logging.info("窗口控制：检测到微信被最小化，隐身恢复（不抢焦点）...")
+            # SW_SHOWNOACTIVATE = 4：显示窗口但不激活、不抢焦点
+            try:
+                ctypes.windll.user32.ShowWindow(self.window._hWnd, 4)
+            except Exception:
+                # 退路：pygetwindow 的 restore（会短暂置前，但总比抓不到强）
+                self.window.restore()
+            time.sleep(0.3)  # 等待窗口恢复绘制
+            return not self.window.isMinimized
+        except Exception as e:
+            logging.error(f"窗口控制：隐身恢复窗口失败 - {e}")
+            return False
+
     def minimize_window(self):
         """
         最小化微信窗口到任务栏。

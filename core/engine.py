@@ -472,6 +472,21 @@ class WeChatEngine:
                         continue
                     time.sleep(0.3)
                     abs_rect = self.wm.get_window_rect()
+                else:
+                    # 隐身模式：窗口若被最小化则无法采集（WGC/PrintWindow/mss 都拿不到），
+                    # 先无焦点恢复，再重新取坐标（否则 abs_rect 是 199x34 的最小化残尺寸）。
+                    if self.wm.window and self.wm.window.isMinimized:
+                        if self.wm.restore_without_activating():
+                            abs_rect = self.wm.get_window_rect() or abs_rect
+                            log("📂 微信原为最小化，已隐身恢复以便后台抓图（未抢焦点）。")
+                            # 窗口刚恢复，旧的 WGC 会话基于残尺寸已失效，重置以重建
+                            if self._wgc is not None:
+                                self._wgc.stop()
+                                self._wgc = None
+                        else:
+                            log("⚠️ 微信被最小化且恢复失败，本轮跳过，60 秒后重试。")
+                            self._interruptible_sleep(SCAN_INTERVAL)
+                            continue
 
                 # 2. 扫描红点（隐身模式：一次整窗抓图后裁剪复用；传统模式：分区域截图）
                 full_img = self._grab_full(abs_rect) if self.stealth_mode else None
