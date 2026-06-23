@@ -69,6 +69,12 @@ class AgentBrain:
         self.personas = self.config.get("contacts_personas", {})
         self.default_persona = self.personas.get("default", {}).get("system_prompt", "")
 
+        # 模板库 = 内置模板 + 用户在 config.yaml 自定义的模板（自定义可覆盖同名内置）。
+        # 修复：内置模板原本只活在 main.py 供 UI 显示，agent 查不到 → 引用内置模板的联系人全部回退默认人设。
+        from .persona_templates import BUILTIN_PERSONA_TEMPLATES
+        self.templates = dict(BUILTIN_PERSONA_TEMPLATES)
+        self.templates.update(self.personas.get("templates", {}) or {})
+
         # 预设的基础 Persona 面具（你可以在这里自定义你的聊天风格和性格画像）
         # 注意：现在优先使用配置文件中的人设，如果没有配置则使用这个默认值
         self.system_prompt = (
@@ -191,7 +197,7 @@ class AgentBrain:
             # 检查是否引用模板
             if "persona_template" in persona_config:
                 template_id = persona_config["persona_template"]
-                templates = self.personas.get("templates", {})
+                templates = self.templates
                 if template_id in templates:
                     template = templates[template_id]
                     logging.info(f"大脑：为联系人 '{contact_name}' 使用模板 '{template.get('name', template_id)}'")
@@ -223,7 +229,7 @@ class AgentBrain:
                     # 检查是否引用模板
                     if "persona_template" in persona_config:
                         template_id = persona_config["persona_template"]
-                        templates = self.personas.get("templates", {})
+                        templates = self.templates
                         if template_id in templates:
                             template = templates[template_id]
                             return template.get("system_prompt", base_persona)
@@ -240,7 +246,7 @@ class AgentBrain:
                     # 检查是否引用模板
                     if "persona_template" in persona_config:
                         template_id = persona_config["persona_template"]
-                        templates = self.personas.get("templates", {})
+                        templates = self.templates
                         if template_id in templates:
                             template = templates[template_id]
                             logging.info(f"大脑：使用模糊匹配+模板 '{template.get('name', template_id)}' 对应联系人 '{contact_name}'")

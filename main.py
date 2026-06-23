@@ -691,9 +691,17 @@ class AppApi:
 
     def get_persona_templates(self):
         """
-        获取人设模板库
+        获取人设模板库（与 agent 共用同一份内置模板，避免两处定义脱节导致模板失效）
         :return: 预设的人设模板
         """
+        try:
+            from core.persona_templates import BUILTIN_PERSONA_TEMPLATES
+            return {"status": "ok", "templates": dict(BUILTIN_PERSONA_TEMPLATES)}
+        except Exception as e:
+            return {"status": "error", "msg": f"获取模板失败: {str(e)}"}
+
+    def _get_persona_templates_legacy_unused(self):
+        """[已废弃] 原内置模板定义，保留以防回滚；实际模板见 core/persona_templates.py"""
         try:
             # 预设人设模板
             templates = {
