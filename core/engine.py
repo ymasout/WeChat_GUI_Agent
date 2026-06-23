@@ -2,7 +2,6 @@ import time
 import logging
 import sys
 import os
-import hashlib
 import json
 
 # 压制 PaddleOCR 的 WARNING 日志
@@ -72,8 +71,6 @@ class WeChatEngine:
         self._use_printwindow = True
         # WGC 后台采集器（隐身模式优先，可抓被遮挡/角落的 GPU 渲染窗口）
         self._wgc = None
-        # 校准坐标缓存（start 时填充，供共享方法使用）
-        self._chat_rect = None
 
     def stop(self):
         """通知引擎准备挂起（在本次循环结束后停止）"""
@@ -88,45 +85,58 @@ class WeChatEngine:
 
     def _calculate_messages_hash(self, messages: list) -> str:
         """
-        P1 阶段新增：计算消息列表的哈希值，用于检测重复触发
-        :param messages: 消息列表
-        :return: MD5 哈希字符串
+        计算"对方消息"的内容签名（V1.5）。只取 sender=="them" 文本拼接，不含自己的消息。
+        :param messages: parse_chat_image 返回的当前屏幕全部可见消息
+        :return: 对方消息拼接后的归一化文本；无对方消息时返回空串
         """
         try:
-            # 将消息转换为统一的字符串格式
-            content = "|".join([f"{m['sender']}:{m['text']}" for m in messages])
-            # 计算 MD5 哈希
-            return hashlib.md5(content.encode('utf-8')).hexdigest()
+            them_texts = [m['text'] for m in messages if m.get('sender') == 'them']
+            if not them_texts:
+                return ""
+            # 归一化：去掉空白，降低 OCR 在空格/换行上的抖动影响
+            content = "|".join(them_texts)
+            return "".join(content.split())
         except Exception as e:
-            logging.error(f"❌ 安全防线：计算消息哈希失败 - {e}")
+            logging.error(f"❌ 安全防线：计算消息签名失败 - {e}")
             return ""
+
+    def _texts_similar(self, a: str, b: str, threshold: float = 0.9) -> bool:
+        """
+        判断两段对方消息文本是否"足够相似"（容忍 OCR 抖动）。
+        OCR 对同一条消息每次可能差一两个字/标点/emoji，导致精确哈希对不上、
+        进而重复回复。改用相似度比对：≥threshold 视为同一批消息。
+        """
+        if a == b:
+            return True
+        if not a or not b:
+            return False
+        try:
+            import difflib
+            ratio = difflib.SequenceMatcher(None, a, b).ratio()
+            return ratio >= threshold
+        except Exception:
+            return False
 
     def _check_duplicate_reply(self, contact_name: str, messages: list) -> bool:
         """
-        P1 阶段新增：检查是否为重复触发（防鞭尸机制）
-        :param contact_name: 联系人名字
-        :param messages: 当前消息列表
+        检查是否为重复触发（防鞭尸）。基于对方消息文本**相似度**，容忍 OCR 抖动。
         :return: True 表示重复，应跳过；False 表示新消息，应回复
         """
         try:
             if not contact_name or not messages:
                 return False
 
-            # 延迟加载哈希缓存（首次使用时才加载）
+            # 延迟加载缓存（首次使用时才加载）
             if not self._hash_cache_loaded:
                 self._load_hash_cache()
 
-            # 计算当前消息哈希
-            current_hash = self._calculate_messages_hash(messages)
-            if not current_hash:
-                return False  # 计算失败时不阻止
+            current = self._calculate_messages_hash(messages)
+            if not current:
+                return False  # 没有对方消息，不阻止
 
-            # 获取该联系人的上次回复哈希
-            last_hash = self.last_replied_hash.get(contact_name)
-
-            if last_hash == current_hash:
-                logging.warning(f"🚨 安全防线：检测到重复触发（防鞭尸），跳过对「{contact_name}」的回复")
-                logging.warning(f"   哈希值: {current_hash[:8]}...")
+            last = self.last_replied_hash.get(contact_name)
+            if last and self._texts_similar(last, current):
+                logging.warning(f"🚨 安全防线：检测到重复触发（防鞭尸，相似度达标），跳过对「{contact_name}」的回复")
                 return True
 
             return False
@@ -136,22 +146,18 @@ class WeChatEngine:
             return False  # 出错时不阻止
 
     def _record_reply_hash(self, contact_name: str, messages: list):
-        """
-        P1 阶段新增：记录已回复的消息哈希
-        :param contact_name: 联系人名字
-        :param messages: 消息列表
-        """
+        """记录已回复的对方消息文本签名（供下次相似度比对）"""
         try:
             if not contact_name or not messages:
                 return
 
-            current_hash = self._calculate_messages_hash(messages)
-            if current_hash:
-                self.last_replied_hash[contact_name] = current_hash
-                logging.debug(f"💾 安全防线：已记录「{contact_name}」的回复哈希: {current_hash[:8]}...")
+            current = self._calculate_messages_hash(messages)
+            if current:
+                self.last_replied_hash[contact_name] = current
+                logging.debug(f"💾 安全防线：已记录「{contact_name}」的回复签名（{len(current)} 字）")
 
         except Exception as e:
-            logging.error(f"❌ 安全防线：记录哈希失败 - {e}")
+            logging.error(f"❌ 安全防线：记录签名失败 - {e}")
 
     def _load_hash_cache(self):
         """P1 阶段新增：从文件加载哈希缓存（延迟加载，避免初始化时递归）"""
@@ -351,7 +357,7 @@ class WeChatEngine:
 
     def _process_messages(self, new_msgs, current_contact, abs_rect):
         """
-        共享的「读取 → 判断 → 回复 → 全量缓存」逻辑。
+        共享的「读取 → 判断 → 回复」逻辑。
         首次扫描与蹲守循环复用此方法，避免两段近乎重复的代码。
         :return: 状态码字符串
             'no_them'   - 没有对方发来的新消息（空包弹）
@@ -392,12 +398,15 @@ class WeChatEngine:
         auto_send = (self.work_mode == 'auto')
         fallback_center = self.vision.config["window"].get("input_box_center") if self.vision and self.vision.config else None
 
-        # 隐身模式平时不抢焦点，但发送这一刻必须把微信置于前台才能输入
-        self.wm.activate_window()
+        # 隐身模式平时不抢焦点，但发送这一刻必须把微信置于前台才能输入。
+        # activate_window 返回是否成功置顶；没成功就别发，否则会点到/打到外部窗口（如本 CLI）。
+        if not self.wm.activate_window():
+            log("⚠️ 微信未能置于前台，跳过本次发送（避免误操作外部窗口），下一轮再试。")
+            return 'no_reply'
         time.sleep(0.3)
         abs_rect = self.wm.get_window_rect() or abs_rect
 
-        self.action.send_message(
+        sent_ok = self.action.send_message(
             text=reply_text,
             auto_send=auto_send,
             vision_engine=self.vision,
@@ -405,7 +414,15 @@ class WeChatEngine:
             fallback_center=fallback_center
         )
 
-        # P1：记录已回复的消息哈希
+        # 【关键】只有真正发送/粘贴成功，才记录签名并报告成功；
+        # 否则（焦点丢失、用户干预、定位失败等）不记哈希——避免"没发成功却被当成已回复"，
+        # 导致后续真消息被防鞭尸误判跳过。
+        if not sent_ok:
+            log("⚠️ 本次发送未成功（焦点/定位/干预中断），不记录签名，下一轮重试。")
+            return 'no_reply'
+
+        # P1：记录已回复的"对方消息签名"。下次扫描时只要对方没发新内容，
+        # 签名不变即跳过——不再需要"全量截图标记已读"的副作用 hack（parser 已无状态）。
         self._record_reply_hash(current_contact, new_msgs)
 
         if auto_send:
@@ -413,14 +430,6 @@ class WeChatEngine:
             time.sleep(3)
         else:
             log("✨ 辅助模式：草稿已备好，等待您检阅补充并手动发送...")
-
-        # 【关键】立刻全量截图，把屏幕上所有内容（包括对方的回复）全部缓存为"已读"
-        abs_rect_refresh = self.wm.get_window_rect()
-        if abs_rect_refresh:
-            digest_img = self._grab_region(abs_rect_refresh, self._chat_rect)
-            if digest_img is not None:
-                self.parser.parse_chat_image(digest_img)
-                log("🔄 全量缓存完毕，屏幕已标记为已读。")
 
         return 'assist' if not auto_send else 'sent'
         
@@ -441,7 +450,6 @@ class WeChatEngine:
         nav_icon_rect = self.vision.config["window"].get("nav_chat_icon_rect")
         chat_rect = self.vision.config["window"].get("chat_content_rect")
         title_rect = self.vision.config["window"].get("chat_title_rect")
-        self._chat_rect = chat_rect  # 供共享方法 _process_messages 使用
 
         if not session_rect or not chat_rect or session_rect == [0, 0, 0, 0]:
             log("致命错误：坐标未校准！请先运行 python vision.py 进行画框校准。")
@@ -551,7 +559,7 @@ class WeChatEngine:
                     log("✅ 聊天窗口已关闭，恢复未读信息扫描。")
                     continue
 
-                # 4. 进入跟踪模式：截图 → 识别 → 回复 → 全量缓存 → 蹲守
+                # 4. 进入跟踪模式：截图 → 识别 → 回复 → 蹲守
                 log("🔁 进入跟踪模式，蹲守 %d 秒..." % FOLLOW_UP_TIMEOUT)
                 follow_up_start = time.time()
                 assist_mode_triggered = False

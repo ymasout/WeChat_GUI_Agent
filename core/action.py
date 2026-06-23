@@ -382,12 +382,56 @@ class ActionExecutor:
         :param vision_engine: (P3引入) 视觉引擎实例，用于特征图锚点匹配
         :param window_rect: (P3引入) 当前微信绝对坐标rect，用于结合相对坐标或者用于截图
         :param fallback_center: (P3引入) 当视觉匹配失败时，兜底用的静态config配置 [x, y]
+        :return: True 表示已成功发送（或辅助模式已成功粘贴）；False 表示任一环节中断/失败。
+                 调用方必须据此判断，不能假定一定成功。
         """
         if not text:
-            return
+            return False
 
         mode_desc = "自动发送" if auto_send else "辅助模式（仅粘贴）"
         logging.info(f"[物理执行层] 接到任务！准备进行整句粘贴 [{mode_desc}]...")
+
+        # 安全护栏：计算"输入框点击坐标的合法 X 下限"。
+        # 输入框必定在右侧聊天区，绝不能落到左侧联系人列表（否则会切换会话、把回复发给错的人！）。
+        # 取聊天内容区左边缘作为下限；拿不到配置时用窗口中线兜底。
+        min_input_x = None
+        try:
+            if vision_engine and vision_engine.config:
+                chat_rect = vision_engine.config.get("window", {}).get("chat_content_rect")
+                if chat_rect and len(chat_rect) >= 1:
+                    min_input_x = int(chat_rect[0])
+        except Exception:
+            min_input_x = None
+        if min_input_x is None and window_rect:
+            min_input_x = int(window_rect["width"] * 0.45)  # 兜底：窗口中线偏左一点
+
+        def _x_in_chat_area(rel_x):
+            """相对窗口的 X 是否落在右侧聊天区（而非左侧联系人列表）"""
+            return min_input_x is None or rel_x >= min_input_x
+
+        def _clamp_into_window(rel_x, rel_y):
+            """
+            把相对窗口的点击坐标钳制到窗口可视范围内（留 8px 余量）。
+            校准坐标可能因窗口缩放/版本差异越界（如 y=709 > 窗口高 707），
+            一旦落到窗口外就会点到下方/旁边的其他窗口，导致微信失焦、发送失败。
+            """
+            if not window_rect:
+                return rel_x, rel_y
+            margin = 8
+            w = window_rect["width"]
+            h = window_rect["height"]
+            cx = max(margin, min(int(rel_x), w - margin))
+            cy = max(margin, min(int(rel_y), h - margin))
+            if (cx, cy) != (int(rel_x), int(rel_y)):
+                logging.warning(f"⚠️ 输入框点击坐标 ({int(rel_x)},{int(rel_y)}) 越出窗口({w}x{h})，已钳制到 ({cx},{cy})。")
+            return cx, cy
+
+        # 【关键前台校验】点击输入框是点"屏幕绝对坐标"。隐身模式下微信可能被遮挡，
+        # 若此刻微信不在前台，这个坐标处可能是别的窗口（如本 CLI），点下去会误点外部窗口、
+        # 把它提到最前，且粘贴/发送也会打到错误窗口。所以点击前必须确认微信确实在前台。
+        if not self._verify_foreground_window():
+            logging.error("🚨 安全防线：点击输入框前微信不在前台，中止发送以防误点外部窗口！")
+            return False
 
         # ================= P3 阶段：视觉锚点定位进化 =================
         # 在准备输入前，强制通过特征找图找准真实、动态的输入框并点击聚焦
@@ -408,7 +452,7 @@ class ActionExecutor:
 
                 # 开始寻找核心锚点
                 anchor_x, anchor_y = vision_engine.find_anchor_position(img_bgra, template_path='data/templates/input_anchor.png')
-                
+
                 # 动态计算输入框坐标！
                 # 根据微信 UI 固定的相对距离推算，比如: 输入框中心点 = 表情图标中心点 X 轴向左偏移 100px，Y 轴向下偏移 30px
                 # 为了后续便于调优，尝试从配置读取，如果没有则用默认经验值
@@ -418,22 +462,39 @@ class ActionExecutor:
                 real_input_x = anchor_x + offset_x
                 real_input_y = anchor_y + offset_y
 
-                logging.info(f"📍 P3 视觉锚点定位成功：锚点({anchor_x},{anchor_y}) -> 动态输入框({real_input_x},{real_input_y})")
-                
-                # 开始执行点击输入框的动作重新夺回/确保焦点
-                self.click_target(window_rect["left"], window_rect["top"], real_input_x, real_input_y)
-                input_clicked = True
-                
+                # 【关键护栏】P3 算出的坐标若落到左侧联系人列表，坚决丢弃，回退静态坐标，
+                # 否则会点到联系人导致切换会话、回复发错人！
+                if not _x_in_chat_area(real_input_x):
+                    logging.warning(
+                        f"🚨 P3 锚点定位结果 X={real_input_x} 落在聊天区左边缘({min_input_x})以左（疑似联系人列表），"
+                        f"丢弃该结果，回退静态坐标以防发错人。"
+                    )
+                else:
+                    logging.info(f"📍 P3 视觉锚点定位成功：锚点({anchor_x},{anchor_y}) -> 动态输入框({real_input_x},{real_input_y})")
+                    # 开始执行点击输入框的动作重新夺回/确保焦点（钳制进窗口内）
+                    cx, cy = _clamp_into_window(real_input_x, real_input_y)
+                    self.click_target(window_rect["left"], window_rect["top"], cx, cy)
+                    input_clicked = True
+
             except Exception as e:
                 logging.warning(f"⚠️ P3 视觉特征匹配兜底：匹配失败 ({e})，将回退使用静态坐标！")
 
         # 兜底旧逻辑
         if not input_clicked and fallback_center:
+            # 兜底坐标同样要过护栏：万一校准坐标本身有问题，宁可不发也不发错
+            if not _x_in_chat_area(fallback_center[0]):
+                logging.error(
+                    f"🚨 安全防线：静态输入框坐标 X={fallback_center[0]} 也落在联系人列表区（<{min_input_x}），"
+                    f"为防止把回复发给错误联系人，中止本次发送！请重新校准输入框坐标。"
+                )
+                return False
             logging.info(f"📍 使用静态 config 坐标强制点击输入框：{fallback_center}")
-            self.click_target(window_rect["left"], window_rect["top"], fallback_center[0], fallback_center[1])
+            cx, cy = _clamp_into_window(fallback_center[0], fallback_center[1])
+            self.click_target(window_rect["left"], window_rect["top"], cx, cy)
             input_clicked = True
         elif not input_clicked:
-            logging.warning("⚠️ 没有进行输入框绝对点击聚焦，存在极大的盲发错位风险！")
+            logging.error("🚨 安全防线：无法定位输入框（视觉匹配失败且无兜底坐标），中止发送以防盲点错位！")
+            return False
         # ==========================================================
         # P1 阶段新增：重新记录鼠标位置作为基准（避免之前 click_target 的移动被误判）
         self._record_mouse_position()
@@ -448,31 +509,31 @@ class ActionExecutor:
                 logging.warning("🚨 安全防线：检测到用户干预，等待用户操作完成...")
                 if not self._wait_for_user_idle(check_interval=1.0, retry_interval=5.0):
                     logging.warning("⏱️ 安全防线：用户持续操作，取消本次发送。")
-                    return
+                    return False
                 logging.info("✅ 安全防线：用户操作已完成，继续发送...")
         except KeyboardInterrupt:
             logging.warning("⚠️ 用户中断操作，取消发送...")
-            return
+            return False
         except RuntimeError as e:
-            if str(e) == "EngineStopped": return
+            if str(e) == "EngineStopped": return False
         except Exception as e:
             logging.warning(f"⚠️ 安全防线：鼠标抢夺检查失败，继续执行 - {e}")
 
         # P1 阶段新增：执行前安全检查 - 验证焦点窗口
         if not self._verify_foreground_window():
             logging.error("🚨 安全防线：焦点已丢失，中断粘贴操作！")
-            return
+            return False
 
         # 核心：整句粘贴（自动备份/恢复剪贴板）
         stream_success = self._type_text(text)
         if not stream_success:
             logging.error("❌ 粘贴失败或中断，取消发送操作")
-            return
+            return False
 
         # 如果是辅助模式，只粘贴不发送
         if not auto_send:
             logging.info(f"[物理执行层] 辅助模式 - 内容已粘贴到输入框，等待用户手动发送。字数统计：{len(text)}")
-            return
+            return True
 
         # 留白时间 0.4 秒，模拟人类打完字大脑核对内容有没有病句的短暂停顿（强行防风控）
         time.sleep(0.4)
@@ -483,19 +544,19 @@ class ActionExecutor:
                 logging.warning("🚨 安全防线：发送前检测到用户干预，等待用户操作完成...")
                 if not self._wait_for_user_idle(check_interval=1.0, retry_interval=5.0):
                     logging.warning("⏱️ 安全防线：用户持续操作，取消本次 Enter 发送。")
-                    return
+                    return False
                 logging.info("✅ 安全防线：用户操作已完成，继续发送...")
         except KeyboardInterrupt:
             logging.warning("⚠️ 用户中断操作，取消发送...")
-            return
+            return False
         except RuntimeError as e:
-            if str(e) == "EngineStopped": return
+            if str(e) == "EngineStopped": return False
         except Exception as e:
             logging.warning(f"⚠️ 安全防线：鼠标抢夺检查失败，继续执行 - {e}")
 
         if not self._verify_foreground_window():
             logging.error("🚨 安全防线：焦点已丢失，中断 Enter 发送操作！")
-            return
+            return False
 
         # 3. 敲下回车键，让这一切物理发生！
         try:
@@ -503,9 +564,10 @@ class ActionExecutor:
             self.keyboard.release(Key.enter)
         except Exception as e:
             logging.error(f"❌ 回车键操作失败: {e}")
-            return
+            return False
 
         logging.info(f"[物理执行层] 整句粘贴 + Enter 发送已完成！字数统计：{len(text)}")
+        return True
 
     def press_escape(self):
         """

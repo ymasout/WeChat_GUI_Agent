@@ -1,4 +1,3 @@
-import hashlib
 import logging
 import sys
 import cv2
@@ -15,27 +14,24 @@ sys.modules['langchain.vectorstores'] = mock_obj
 sys.modules['langchain.embeddings'] = mock_obj
 
 from paddleocr import PaddleOCR
-from collections import deque
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
 class OCRParser:
     """
-    OCR 文本识别与消息解析引擎
-    负责识别聊天记录图片中的文字，判断发送方（我/对方/系统），并维护消息去重状态墙。
+    OCR 文本识别与消息解析引擎（V1.5 重构：纯函数化）
+    职责单一：识别聊天记录图片中的文字，判断发送方（我/对方/系统），返回当前屏幕可见消息。
+    不再维护任何去重状态——去重逻辑统一收口到 engine 层（基于对方消息内容），
+    避免"一个函数既读消息又偷偷标记已读"导致的重复回复/吞消息 Bug。
     """
-    def __init__(self, confidence_threshold=0.7, max_history=500):
+    def __init__(self, confidence_threshold=0.7):
         # 禁用没必要的组件以求最速：不分析文字倾斜（因为微信都是正向的）
         logging.info("组件挂载：正在初始化本地 PaddleOCR 视觉大脑，首次将加载静态推理图库，请稍候...")
         # 既然我们已经回滚到了极其稳定的 2.8.1 长期支持版，我们现在可以重新把静音开关开起来了！
         # 彻底屏蔽掉底层为了汇报引擎参数而吐出的一整屏极其难看的 DEBUG 日志墙。
         self.ocr = PaddleOCR(use_angle_cls=False, lang="ch", show_log=False)
         self.confidence_threshold = confidence_threshold
-        
-        # 消息去重用的哈希集合与先进先出清理缓存
-        self.processed_hashes = set()
-        self.message_history = deque(maxlen=max_history)
-        
+
         # 多模态类型（系统提示字眼），如果遇到了这几个关键词之一，说明发来的不是纯文字
         self.multimodal_keywords = ['[语音]', '[图片]', '[视频]', '[文件]', '[转账]', '[动画表情]', '[位置]']
 
@@ -109,83 +105,115 @@ class OCRParser:
         
         return items
 
-    def _generate_message_hash(self, text, sender, sequence_context=""):
+    def _detect_green_bubble(self, bgr_image, bbox) -> bool:
         """
-        [核心去重算法] 利用组合了前后文序列的复合信息生成这条消息的唯一哈希指纹。
-        用来解决防灾难级别的连环回复 Bug：
-        如果用户连发了两句“在吗”，因为这两句在屏幕上出现的绝对"上下文队列"截然不同，所以可以完美切分哈希，不会杀掉第二条。
-        """
-        raw = f"{sequence_context}|{sender}|{text}"
-        return hashlib.md5(raw.encode('utf-8')).hexdigest()
+        检测文本所在气泡是否为微信的【绿色气泡】（=我发的）。
 
-    def parse_chat_image(self, bgr_image, digest_only_me=False) -> List[Dict[str, Any]]:
+        微信自己发的消息是绿色气泡（约 #95EC69），对方是白/灰气泡。
+        绿色信号比 X 坐标稳得多，且完全不受消息长短影响——这是区分发件人的最优信号。
+        做法：取文本框周围一圈区域，统计绿色像素占比，超过阈值即判定为绿气泡。
+
+        :param bgr_image: 整张聊天区 BGR 图
+        :param bbox: 文本框四点坐标 [[x,y],...]
+        :return: True=绿气泡(我), False=非绿(对方/未知，交给几何兜底)
         """
-        对截取下来的【聊天记录大区】进行文本提取与解析
+        try:
+            import numpy as np
+            h, w = bgr_image.shape[:2]
+            xs = [int(p[0]) for p in bbox]
+            ys = [int(p[1]) for p in bbox]
+            # 向外扩一圈，把气泡背景纳入采样（文本本身是深色，气泡底色才是绿）
+            pad = 6
+            x1 = max(0, min(xs) - pad); x2 = min(w, max(xs) + pad)
+            y1 = max(0, min(ys) - pad); y2 = min(h, max(ys) + pad)
+            if x2 <= x1 or y2 <= y1:
+                return False
+            roi = bgr_image[y1:y2, x1:x2]
+            if roi.size == 0:
+                return False
+
+            # 微信绿气泡 #95EC69 ≈ BGR(105, 236, 149)。用 HSV 框定"嫩绿"范围更鲁棒。
+            hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+            # 绿色 H 约 35~85，S/V 需较高（排除灰白）
+            lower = np.array([35, 60, 120])
+            upper = np.array([85, 255, 255])
+            mask = cv2.inRange(hsv, lower, upper)
+            green_ratio = float(cv2.countNonZero(mask)) / float(mask.size)
+            # 气泡底色占采样区相当比例才算数（文字会占掉一部分），8% 是经验阈值
+            return green_ratio > 0.08
+        except Exception as e:
+            logging.debug(f"绿气泡检测失败（忽略，回退几何判断）: {e}")
+            return False
+
+    def parse_chat_image(self, bgr_image) -> List[Dict[str, Any]]:
+        """
+        对截取下来的【聊天记录大区】进行文本提取与解析（V1.5：纯函数，无副作用）。
+        返回**当前屏幕上所有可见的消息**（已过滤系统提示/低置信度），按从上到下排序。
+        去重交给上层 engine 基于内容判断，本方法不维护任何状态。
         :param bgr_image: 视界模块截取过来的聊天区域 numpy 图片
-        :param digest_only_me: 消化模式 - 若为 True，只标记"我"发的消息为已读，
-                               对方的消息不加入去重集合，确保秒回不被吞噬
-        :return: 经过滤处理并确认为【全新未处理过】的消息字典列表
+        :return: [{"text", "sender": "them"/"me", "is_multimodal", "bbox"}, ...]
         """
         if bgr_image is None or bgr_image.size == 0:
             return []
-            
+
         # [极为关键的通道转换] `mss` 库截屏默认带出透明通道变成 4通道(BGRA)图片
         # 如果不降维成纯 3通道(BGR)，会导致 PaddleOCR/PaddleX 底层数组在进行均值正规化处理(NormalizeImage)时 index out of range 越界崩溃！
         if len(bgr_image.shape) == 3 and bgr_image.shape[2] == 4:
             bgr_image = cv2.cvtColor(bgr_image, cv2.COLOR_BGRA2BGR)
-            
+
         height, width, _ = bgr_image.shape
-        
+
         # 开启推理：results[0] 即为该图片的一组二维列表检测结果
         # 数据结构为: [[[[左上x,左上y], [右上x,右上y], [...], [...]], ('文本内容', 置信度分)], ...]
         # 最新版 PaddleOCR(PaddleX) 已经不再需要 cls 参数了
         results = self.ocr.ocr(bgr_image)
-        
+
         if not results or not results[0]:
             return []
-            
+
         raw_elements = results[0]
         # 【物理排序】：严格按照文本块的左上角顶点 Y 坐标进行从上往下的时序排列！
         raw_elements.sort(key=lambda item: item[0][0][1])
-        
+
         parsed_messages = []
-        current_sequence_texts = [] # 记录本次屏幕内从上到下扫过的文字链
-        
+
         for element in raw_elements:
             bbox, (text, conf) = element
-            
+
             # 1. 置信度打回：OCR 对于很模糊的头像或者杂乱背景容易幻觉出意义不明的乱码
             if conf < self.confidence_threshold:
                 continue
-                
+
             text = text.strip()
             if not text:
                 continue
-                
+
             # 取矩形四个点的所有 X 坐标，找到它在这个屏幕上的最左侧起点和最右侧终点
             xs = [p[0] for p in bbox]
             min_x = min(xs)
             max_x = max(xs)
             rel_min_x = min_x / width
             rel_max_x = max_x / width
-            
-            # 【致命 BUG 修复】：不能用中心点(Center X) 算！
-            # 因为如果对方发了一长串话横跨了整个屏幕，中心点就会接近 0.5（中央），然后被误杀当成系统时间提示给丢弃掉（空包弹）！
-            # 正确的空间几何学是：
-            # - 对方的消息一定是从最左侧的头像气泡发起的，所以它的起始 X (min_x) 一定死死贴住屏幕左侧（通常 < 0.2）
-            # - 我的消息一定是从最右侧头像发起的甚至贴边界，所以它的结束 X (max_x) 一定非常靠右（通常 > 0.8）
-            # - 只有那种又没贴着左边，又没贴着右边，短小居中的，才是系统时间或撤回提示。
-            
-            if rel_min_x < 0.45:
-                # 哪怕超长文本向右延伸，只要起笔在左半边（< 45%），一律视作对方发来的
-                sender = "them"
-            elif rel_max_x > 0.55:
-                # 只要落笔跨过了右半屏幕的中线（> 55%），哪怕是向左再怎么延伸，一律视作我发出去的
+
+            # 【发件人判断 V1.5：颜色为主 + 几何兜底】
+            # 微信自己发的是绿气泡、对方是白/灰气泡——颜色信号比 X 坐标稳得多，
+            # 且完全不受消息长短影响，根治"长消息右对齐却被误判成对方"的自言自语 bug。
+            left_margin = rel_min_x          # 文本左缘到屏幕左侧的距离（占比）
+            right_margin = 1.0 - rel_max_x   # 文本右缘到屏幕右侧的距离（占比）
+
+            # 居中的系统提示（时间/撤回）：两侧都不贴边，且文本较窄
+            is_centered = left_margin > 0.2 and right_margin > 0.2
+            if is_centered and (rel_max_x - rel_min_x) < 0.55:
+                # 又没贴左、又没贴右、还不宽 → 系统时间或撤回提示，跳过
+                continue
+
+            if self._detect_green_bubble(bgr_image, bbox):
+                # 检测到绿气泡 → 一定是我发的
                 sender = "me"
             else:
-                # 这种完全缩在屏幕最中心一小戳位置（45% ~ 55% 之间）的，必定是系统时间或撤回提示
-                continue
-                
+                # 非绿（白/灰气泡，或深色主题绿色检测失效）→ 用左右边距兜底：谁贴得更紧就是谁发的
+                sender = "them" if left_margin <= right_margin else "me"
+
             # 3. 多模态/异常富文本兜底降级防御判断
             is_multimodal = False
             for keyword in self.multimodal_keywords:
@@ -204,38 +232,15 @@ class OCRParser:
             # 如果是系统提示，直接跳过，不作为对方的消息处理
             if is_system_message:
                 continue
-                    
-            # 4. 防重复哈希与状态更新机制 
-            # 把此时积累在本次截图扫出的前两句话（如果有），当作这句话的“时空锚点指纹”
-            sequence_context_str = "_".join(current_sequence_texts[-2:]) 
-            
-            msg_hash = self._generate_message_hash(text, sender, sequence_context_str)
-            current_sequence_texts.append(text)
-            
-            # 消化模式：只标记"我"的消息为已读，对方的消息跳过不吞噬
-            if digest_only_me and sender == "them":
-                continue
-            
-            # ---> 如果这是一条在这个上下文中从来没见过的未消费消息！
-            if msg_hash not in self.processed_hashes:
-                # 立即将其封印刻进本地的记忆缓存库里！
-                self.processed_hashes.add(msg_hash)
-                self.message_history.append(msg_hash)
-                
-                # 如果超载，淘汰陈旧记忆，保证内存极低消耗
-                if len(self.message_history) > self.message_history.maxlen - 10:
-                    oldest_hash = self.message_history.popleft()
-                    if oldest_hash in self.processed_hashes:
-                        self.processed_hashes.remove(oldest_hash)
-                
-                # 构建正规化消息数据交付给上层调用者
-                parsed_messages.append({
-                    "text": text,
-                    "sender": sender,
-                    "is_multimodal": is_multimodal,
-                    "bbox": bbox
-                })
-                
+
+            # 构建正规化消息数据交付给上层调用者（不做任何去重，交给 engine 层）
+            parsed_messages.append({
+                "text": text,
+                "sender": sender,
+                "is_multimodal": is_multimodal,
+                "bbox": bbox
+            })
+
         return parsed_messages
 
 if __name__ == "__main__":
@@ -261,11 +266,11 @@ if __name__ == "__main__":
             parser = OCRParser(confidence_threshold=0.8)
             new_msgs = parser.parse_chat_image(chat_img)
             
-            print("\n=========== 本次截屏「全新」识别到的文本如下 ===========")
+            print("\n=========== 本次截屏识别到的所有可见消息如下 ===========")
             for m in new_msgs:
                 tag_color = "🟢" if m['sender'] == 'me' else "🔵"
                 text_content = f"⚠️ [需要降级兜底的媒体]" if m['is_multimodal'] else m['text']
                 print(f"{tag_color} [{'我' if m['sender'] == 'me' else '对方'}]: {text_content} (原始: {m['text']})")
-            
+
             print("=====================================================")
-            print("小提示：你可以试着连跑两遍本文件！你会发现第二遍时上面的消息都不会再输出，因为它们被指纹墙完美拦截（去重成功）了！\n")
+            print("说明：parse_chat_image 现为纯函数，返回当前屏幕全部可见消息；去重由 engine 层基于内容判断。\n")

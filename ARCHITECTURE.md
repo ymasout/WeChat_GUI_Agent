@@ -15,7 +15,7 @@
 │   ├── engine.py            # WeChatEngine 引擎类（主循环 + 跟踪追击 + 可中断休眠）
 │   ├── window_manager.py    # 窗口控制模块（激活、锁定、最小化、DPI 感知）
 │   ├── vision.py            # 视觉截屏与 HSV 未读检测（线程安全 mss + 交互式校准）
-│   ├── ocr_parser.py        # PaddleOCR 识别与消息解析（归属判断、去重、digest 模式）
+│   ├── ocr_parser.py        # PaddleOCR 识别与消息解析（纯函数：归属判断、系统消息过滤）
 │   ├── agent.py             # LLM 大脑模块（DeepSeek/OpenAI 兼容，.env 优先读取）
 │   ├── action.py            # 执行层模块（拟人流式输出、剪贴板注入、双击）
 │   ├── memory_manager.py    # P2 记忆管理模块（SQLite 存储、上下文检索）
@@ -196,11 +196,24 @@ flowchart TD
 
 | 方法 | 功能 | 数据结构 |
 |------|------|----------|
-| `_calculate_messages_hash()` | 计算消息列表 MD5 哈希 | `MD5(sender:text|...)` |
-| `_check_duplicate_reply()` | 对比历史哈希检测重复 | 返回 `True` 则跳过 |
-| `_record_reply_hash()` | 记录已回复的消息哈希 | 更新内存缓存 |
+| `_calculate_messages_hash()` | 计算**对方消息**内容签名（V1.5：只哈希 `them` 文本，不含自己的回复） | `MD5(them文本\|them文本\|...)` |
+| `_check_duplicate_reply()` | 对比历史签名检测重复 | 返回 `True` 则跳过 |
+| `_record_reply_hash()` | 记录已回复的对方消息签名 | 更新内存缓存 |
 | `_load_hash_cache()` | 从文件加载缓存（延迟） | `data/reply_hash_cache.json` |
 | `_save_hash_cache()` | 保存缓存到文件 | JSON 序列化 |
+
+> **V1.5 去重重构（修复"重复回复/吞消息" Bug）**：早先存在**两层去重打架**——
+> `OCRParser.parse_chat_image` 内部用"屏幕前两行上下文 + 文本"的哈希维护 `processed_hashes` 状态，
+> 同一函数既"读取新消息"又"偷偷标记已读"（语义相反），且哈希依赖屏幕相邻行，
+> 一滚动 / OCR 飘字就漂移；engine 又在外套了第二层。两层口径不同、互相干扰。
+>
+> 现已收口为**单层、基于内容、读写分离**：
+> - `parse_chat_image` 改为**纯函数**，只返回当前屏幕全部可见消息，不维护任何状态；
+> - 去重唯一收口在 engine，签名**只取对方(`them`)消息文本拼接**——自己的回复出现在屏幕上不改变签名（不会重复回复），对方发新内容则签名变化（触发回复），连发多句也能正确区分；
+> - 删除了"回复后全量截图标记已读"的副作用 hack（parser 已无状态，不再需要）。
+>
+> **已知边界**（纯视觉固有局限）：聊天大幅滚动、对方早先消息滚出屏幕后签名会变短，
+> 极端情况下可能对可见消息重复回复一次；实际影响有限，旧方案此问题更严重。
 
 #### 缓存机制
 ```python
