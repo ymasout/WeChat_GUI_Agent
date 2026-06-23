@@ -479,19 +479,24 @@ ON messages (contact_name, created_at DESC);
 
 #### 2. 数据隐私保护
 
-**Base64 混淆机制：**
+**Base64 混淆机制（注意：是编码混淆，不是加密）：**
 ```python
-# 加密存储
-encrypted_content = base64.b64encode(content.encode('utf-8'))
+# 混淆存储（base64 编码）
+obfuscated_content = base64.b64encode(content.encode('utf-8'))
 
-# 解密读取
-decrypted_content = base64.b64decode(encrypted_bytes).decode('utf-8')
+# 解混淆读取（base64 解码）
+plain_content = base64.b64decode(obfuscated_bytes).decode('utf-8')
 ```
 
+> ⚠️ **重要澄清**：base64 是**编码**而非**加密**，任何人 `base64decode` 即可还原，没有任何密码学强度。
+> 它只能防止"随手打开数据库一眼看到明文"，挡不住有意读取。若需真正的隐私保护，
+> 应改用对称加密（如 `cryptography.Fernet` + 本地密钥文件）。配置项 `enable_encryption`
+> 为历史兼容保留，实际语义是"是否启用混淆"。
+
 **保护策略：**
-- ✅ 本地数据库内容混淆，防止明文泄露
-- ✅ 可配置开关 `enable_encryption`
-- ✅ 支持导出加密数据进行备份
+- ✅ 本地数据库内容混淆，避免无意瞥见明文（⚠️ 非加密，防不住有意读取）
+- ✅ 可配置开关 `enable_encryption`（实为混淆开关）
+- ✅ 支持导出数据进行备份
 
 #### 3. 滑动窗口机制
 
@@ -598,7 +603,7 @@ memory:
 
 | 安全措施 | 实现方式 | 保护对象 |
 |----------|----------|----------|
-| **内容混淆** | Base64 编码 | 防止明文泄露 |
+| **内容混淆** | Base64 编码（⚠️非加密） | 避免无意瞥见明文 |
 | **本地存储** | SQLite 文件 | 数据不外传 |
 | **导出控制** | JSON 格式导出 | 便于备份管理 |
 | **清理功能** | `clear_contact_memory` | 支持手动清理 |

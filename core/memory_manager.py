@@ -21,14 +21,20 @@ class MemoryManager:
     - 使用 SQLite 本地数据库存储
     - 支持按联系人维度管理上下文
     - 实现滑动窗口机制自动清理旧记录
-    - 提供基础混淆保护隐私
+    - 提供基础混淆，避免数据库被随手打开时一眼看到明文
+
+    ⚠️ 重要说明：内容仅用 base64 **编码混淆**，这不是加密！
+    base64 任何人都能 `base64decode` 还原，没有任何密码学保护。
+    它只能防"无意瞥见明文"，挡不住有意读取。若需真正的隐私保护，
+    应改用对称加密（如 cryptography.Fernet + 本地密钥文件）。
+    `enable_encryption` 参数名为历史兼容保留，实际语义是"是否启用混淆"。
     """
 
     def __init__(self, db_path: str = "data/memory.db", enable_encryption: bool = True):
         """
         初始化记忆管理器
         :param db_path: 数据库文件路径
-        :param enable_encryption: 是否启用内容混淆（base64）
+        :param enable_encryption: 是否启用内容混淆（base64 编码，非加密；名称为历史兼容保留）
         """
         self.db_path = db_path
         self.enable_encryption = enable_encryption
@@ -234,7 +240,7 @@ class MemoryManager:
                             "content": decrypted_content
                         })
                     except Exception as e:
-                        logging.warning(f"⚠️ 记忆管理器：解密消息失败，跳过该条记录 - {e}")
+                        logging.warning(f"⚠️ 记忆管理器：解混淆消息失败，跳过该条记录 - {e}")
                         continue
 
                 logging.debug(f"💾 记忆管理器：获取 {contact_name} 的 {len(context)} 条历史记录")
@@ -349,7 +355,7 @@ class MemoryManager:
                             "timestamp": row['timestamp']
                         })
                     except Exception as e:
-                        logging.warning(f"⚠️ 记忆管理器：导出时解密失败，跳过该条记录 - {e}")
+                        logging.warning(f"⚠️ 记忆管理器：导出时解混淆失败，跳过该条记录 - {e}")
                         continue
 
                 return json.dumps(export_data, ensure_ascii=False, indent=2)

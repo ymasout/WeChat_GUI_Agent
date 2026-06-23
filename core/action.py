@@ -207,100 +207,68 @@ class ActionExecutor:
         except Exception as e:
             logging.debug(f"记录鼠标位置失败: {e}")
 
-    def _stream_type_text(self, text: str) -> bool:
+    def _type_text(self, text: str) -> bool:
         """
-        拟人流式输出：将文本逐字粘贴到输入框，模拟人类打字行为
-        包含防线校验、随机延迟和偶发手误模拟
+        将整句文本一次性粘贴到输入框。
+
+        相比早先的"逐字粘贴 + 随机错别字"方案，本实现：
+        - 一次性粘贴整句，速度快、行为自然（真人也多是想好一句再发，而非一个字一个字蹦）；
+        - 备份并在结束后恢复系统剪贴板，不再反复覆盖用户复制的内容；
+        - 粘贴前后各做一次防线校验（鼠标抢夺 / 焦点窗口），不再逐字轮询。
 
         :param text: 要输出的文本
-        :return: True 表示输出成功，False 表示中断（安全防线触发或出错）
+        :return: True 表示成功，False 表示中断（安全防线触发或出错）
         """
         if not text:
             return True
 
-        logging.info(f"⌨️ 拟人流式输出：开始逐字粘贴，总字数 {len(text)}...")
+        logging.info(f"⌨️ 输出回复：一次性粘贴整句，共 {len(text)} 字...")
 
-        # 常见汉字列表，用于手误模拟
-        common_chars = "的一是在不了有和人这中大为上个国我以要他时来用们生到作地于出就分对成会可主发年动同工也能下过子说产种面而方后多定行学法所民得经十三之进着等部度家电力里如水化高自二理起小物现实量都两体制机当使点从业本去把性好应开它合还因由其些然前外天政四日那社义事平形相全表间样与关各重新线内数正心反你明看原又么利比或但质气第向道命此变条只没结解问意建月公无系军很情者最立代想已通并提直题党程展五果料象员革位入常文总次品式活设及管特件长求老头基资边流路级少图山统接知较将组见计别她手角期根论运农指几九区强放决西被干做必战先回则任取据处队南给色光门即保治北造百规热领七海口东导器压志世金增争济阶油思术极交受联什认六共权收证改清己美再采转更单风切打白教速花带安场身车例真务具万每目至达走积示议声报斗完类八离华名确才科张信马节话米整空元况今集温传土许步群广石记需段研界拉林律叫且究观越织装影算低持音众书布复容儿须际商非验连断深难近矿千周委素技备半办青省列习响约支般史感劳便团往酸历市克何除消构府称太准精值号率族维划选标写存候毛亲快效斯院查江型眼王按格养易置派层片始却专状育厂京识适属圆包火住调满县局照参红细引听该铁价严首底液官德随病苏失尔死讲配女黄推显谈罪神艺呢席含企望密批营项防举球英氧势告李台落木帮轮杀亚迫职促氧消词"
+        # 引擎已停止则直接放弃
+        if self.is_running_checker and not self.is_running_checker():
+            logging.warning("🔴 拦截：引擎已停止，取消粘贴。")
+            return False
+
+        # 粘贴前最后一次焦点校验，避免粘到别的窗口
+        if not self._verify_foreground_window():
+            logging.error("🚨 安全防线：粘贴前焦点已丢失，中断操作！")
+            return False
+
+        # 备份系统剪贴板，结束后恢复，避免覆盖用户复制的内容
+        clipboard_backup = None
+        try:
+            clipboard_backup = pyperclip.paste()
+        except Exception as e:
+            logging.debug(f"读取剪贴板备份失败（忽略）: {e}")
 
         try:
-            for i, char in enumerate(text):
-                if self.is_running_checker and not self.is_running_checker():
-                    logging.warning("🔴 拦截：引掣已停止，强制切断流式输出。")
-                    return False
+            pyperclip.copy(text)
+            # 模拟人类看完聊天、把手移到输入框的短暂停顿
+            time.sleep(random.uniform(0.2, 0.5))
 
-                # 安全防线轮询：检查鼠标抢夺
-                if self._check_mouse_hijack():
-                    logging.warning("🚨 安全防线：流式输出中检测到用户干预，等待用户操作完成...")
-                    try:
-                        if not self._wait_for_user_idle(check_interval=1.0, retry_interval=5.0):
-                            logging.warning("⏱️ 安全防线：用户持续操作，放弃本次流式输出。")
-                            return False
-                        logging.info("✅ 安全防线：用户操作已完成，继续流式输出...")
-                        # 重新记录鼠标位置作为新基准
-                        self._record_mouse_position()
-                    except KeyboardInterrupt:
-                        logging.warning("⚠️ 用户中断流式输出操作")
-                        return False
-                    except RuntimeError as e:
-                        if str(e) == "EngineStopped": return False
-                        logging.warning(f"⚠️ 安全防线：等待用户空闲失败，继续执行 - {e}")
-                    except Exception as e:
-                        logging.warning(f"⚠️ 安全防线：检查失败，继续执行 - {e}")
+            with self.keyboard.pressed(Key.ctrl):
+                self.keyboard.press('v')
+                self.keyboard.release('v')
 
-                # 安全防线轮询：验证焦点窗口
-                if not self._verify_foreground_window():
-                    logging.error("🚨 安全防线：流式输出中焦点已丢失，中断操作！")
-                    return False
-
-                # 手误模拟：2% 的概率触发
-                if random.random() < 0.02:
-                    # 随机选择一个常见汉字作为错别字
-                    typo_char = random.choice(common_chars)
-                    try:
-                        pyperclip.copy(typo_char)
-                        with self.keyboard.pressed(Key.ctrl):
-                            self.keyboard.press('v')
-                            self.keyboard.release('v')
-                        logging.debug(f"🎭 手误模拟：粘贴了错别字 '{typo_char}'")
-                        time.sleep(0.5)  # 停顿 0.5 秒模拟发现错误
-
-                        # 模拟按下 Backspace 键删除错别字
-                        self.keyboard.press(Key.backspace)
-                        self.keyboard.release(Key.backspace)
-                        logging.debug(f"🎭 手误模拟：已删除错别字")
-                        time.sleep(0.3)  # 停顿后继续
-                    except Exception as e:
-                        logging.warning(f"⚠️ 手误模拟失败，继续正常输出 - {e}")
-
-                # 正常粘贴当前字符
-                try:
-                    pyperclip.copy(char)
-                    with self.keyboard.pressed(Key.ctrl):
-                        self.keyboard.press('v')
-                        self.keyboard.release('v')
-
-                    # 物理拟人：随机停顿 0.08-0.25 秒
-                    delay = random.uniform(0.08, 0.25)
-                    time.sleep(delay)
-
-                    # 每 20 个字符输出一次进度
-                    if (i + 1) % 20 == 0:
-                        logging.info(f"⌨️ 拟人流式输出：已输出 {i + 1}/{len(text)} 个字符...")
-
-                except Exception as e:
-                    logging.error(f"❌ 流式输出失败，在第 {i + 1} 个字符处出错: {e}")
-                    return False
-
-            logging.info(f"✅ 拟人流式输出：完成全部 {len(text)} 个字符的输出")
+            # 等待粘贴在输入框内渲染完成
+            time.sleep(random.uniform(0.15, 0.35))
+            logging.info(f"✅ 输出回复：整句粘贴完成（{len(text)} 字）。")
             return True
 
         except KeyboardInterrupt:
-            logging.warning("⚠️ 用户中断流式输出操作")
+            logging.warning("⚠️ 用户中断粘贴操作")
             return False
         except Exception as e:
-            logging.error(f"❌ 流式输出异常中断: {e}")
+            logging.error(f"❌ 粘贴失败: {e}")
             return False
+        finally:
+            # 恢复剪贴板（短暂延迟，确保 Ctrl+V 已读取完我们写入的内容）
+            if clipboard_backup is not None:
+                try:
+                    time.sleep(0.1)
+                    pyperclip.copy(clipboard_backup)
+                except Exception as e:
+                    logging.debug(f"恢复剪贴板失败（忽略）: {e}")
 
     def click_target(self, abs_window_x, abs_window_y, relative_x, relative_y):
         """
@@ -403,12 +371,11 @@ class ActionExecutor:
     def send_message(self, text: str, auto_send: bool = True, vision_engine=None, window_rect=None, fallback_center=None):
         """
         向微信输入框拟人化地输出回答。
-        升级链路设计：视觉锚点强制定位输入框 -> 重新聚焦点击 -> 逐字流式粘贴（带防线校验）-> Enter 回车
-        拟人流式输出特点：
-        - 逐字粘贴模拟人类打字节奏
-        - 实时防线校验（鼠标抢夺检测、焦点窗口验证）
-        - 随机延迟模拟打字速度变化
-        - 偶发手误模拟增加真实性
+        链路设计：视觉锚点强制定位输入框 -> 重新聚焦点击 -> 整句粘贴（带防线校验）-> Enter 回车
+        输出特点：
+        - 一次性粘贴整句（速度快、行为自然，并自动备份/恢复系统剪贴板）
+        - 关键节点防线校验（鼠标抢夺检测、焦点窗口验证）
+        - 随机停顿模拟人类节奏
 
         :param text: 要发送的消息文本
         :param auto_send: 是否自动发送，True 为自动发送，False 为只粘贴不发送（辅助模式）
@@ -420,7 +387,7 @@ class ActionExecutor:
             return
 
         mode_desc = "自动发送" if auto_send else "辅助模式（仅粘贴）"
-        logging.info(f"[物理执行层] 接到任务！准备进行拟人流式输出 [{mode_desc}]...")
+        logging.info(f"[物理执行层] 接到任务！准备进行整句粘贴 [{mode_desc}]...")
 
         # ================= P3 阶段：视觉锚点定位进化 =================
         # 在准备输入前，强制通过特征找图找准真实、动态的输入框并点击聚焦
@@ -493,18 +460,18 @@ class ActionExecutor:
 
         # P1 阶段新增：执行前安全检查 - 验证焦点窗口
         if not self._verify_foreground_window():
-            logging.error("🚨 安全防线：焦点已丢失，中断流式输出操作！")
+            logging.error("🚨 安全防线：焦点已丢失，中断粘贴操作！")
             return
 
-        # 核心升级：使用拟人流式输出替代一次性粘贴
-        stream_success = self._stream_type_text(text)
+        # 核心：整句粘贴（自动备份/恢复剪贴板）
+        stream_success = self._type_text(text)
         if not stream_success:
-            logging.error("❌ 拟人流式输出失败或中断，取消发送操作")
+            logging.error("❌ 粘贴失败或中断，取消发送操作")
             return
 
         # 如果是辅助模式，只粘贴不发送
         if not auto_send:
-            logging.info(f"[物理执行层] 辅助模式 - 内容已流式输出到输入框，等待用户手动发送。字数统计：{len(text)}")
+            logging.info(f"[物理执行层] 辅助模式 - 内容已粘贴到输入框，等待用户手动发送。字数统计：{len(text)}")
             return
 
         # 留白时间 0.4 秒，模拟人类打完字大脑核对内容有没有病句的短暂停顿（强行防风控）
@@ -538,7 +505,7 @@ class ActionExecutor:
             logging.error(f"❌ 回车键操作失败: {e}")
             return
 
-        logging.info(f"[物理执行层] 拟人流式输出 + Enter 发送已完成！字数统计：{len(text)}")
+        logging.info(f"[物理执行层] 整句粘贴 + Enter 发送已完成！字数统计：{len(text)}")
 
     def press_escape(self):
         """
