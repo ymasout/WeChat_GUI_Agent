@@ -45,6 +45,32 @@ class VisionEngine:
             img = np.array(sct_img)
         return img
 
+    def crop_region(self, full_img, offset_rect):
+        """
+        从「整个微信窗口」的截图中裁剪出指定偏移区域。
+        与 capture_region 的区别：capture_region 重新对屏幕坐标截图（要求窗口在前台可见），
+        而本方法直接在内存里的整窗图像上裁剪——配合 PrintWindow 后台抓图实现隐身模式。
+
+        :param full_img: 整个微信窗口的 numpy 图像（BGRA 或 BGR）
+        :param offset_rect: config 中定义的 [偏移X, 偏移Y, 宽, 高]（相对窗口左上角）
+        :return: 裁剪出的 numpy 子图，参数非法时返回 None
+        """
+        if full_img is None or getattr(full_img, "size", 0) == 0 or not offset_rect:
+            return None
+
+        h, w = full_img.shape[:2]
+        x = max(0, int(offset_rect[0]))
+        y = max(0, int(offset_rect[1]))
+        # 边界保护：裁剪范围不得越过整窗图像边缘
+        x2 = min(w, x + int(offset_rect[2]))
+        y2 = min(h, y + int(offset_rect[3]))
+
+        if x2 <= x or y2 <= y:
+            logging.error(f"视界：裁剪区域非法 offset={offset_rect}，整窗尺寸=({w}x{h})")
+            return None
+
+        return full_img[y:y2, x:x2]
+
     def detect_unread_red_dots(self, bgra_image):
         """
         抛弃高消耗的全图 SSIM 对比，采用极低成本的 HSV 提取“纯红色像素群”方法。
@@ -138,6 +164,58 @@ class VisionEngine:
         # 按照 Y 坐标排序，优先上方（最新的）消息
         red_dots.sort(key=lambda p: p[1])
         return red_dots
+
+    def find_anchor_position(self, screen_image_path, template_path='data/templates/input_anchor.png'):
+        """
+        通过 OpenCV 的 cv2.matchTemplate 进行特征模板匹配，找到屏幕或窗口截图上特征图案的绝对/相对中心点坐标
+        :param screen_image_path: 截图的文件路径，或直接传入 numpy image
+        :param template_path: 特征图路径 (如输入框旁的表情图标)
+        :return: (中心点x, 中心点y) 如果找不到则抛出 ValueError
+        """
+        import os
+        
+        # 1. 记载或解析传入图片
+        screen_img = None
+        if isinstance(screen_image_path, str):
+            if not os.path.exists(screen_image_path):
+                raise ValueError(f"Screen image path does not exist: {screen_image_path}")
+            screen_img = cv2.imdecode(np.fromfile(screen_image_path, dtype=np.uint8), cv2.IMREAD_COLOR)
+        elif isinstance(screen_image_path, np.ndarray):
+            screen_img = screen_image_path
+        else:
+            raise ValueError("screen_image_path 必须是文件路径或 numpy 数组")
+
+        if screen_img is None or screen_img.size == 0:
+            raise ValueError("Failed to load or parse screen image array.")
+
+        # mss / PrintWindow 抓出来的是 4 通道 BGRA，而模板是 3 通道 BGR，
+        # cv2.matchTemplate 要求通道数一致，否则直接报错。这里统一降维到 BGR。
+        if len(screen_img.shape) == 3 and screen_img.shape[2] == 4:
+            screen_img = cv2.cvtColor(screen_img, cv2.COLOR_BGRA2BGR)
+
+        # 2. 加载模板图案
+        if not os.path.exists(template_path):
+            raise ValueError(f"Template path does not exist: {template_path}")
+        template = cv2.imdecode(np.fromfile(template_path, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if template is None or template.size == 0:
+            raise ValueError(f"Failed to load template image from {template_path}")
+
+        # 转换为灰度图匹配更稳定（可选，但通常彩色/灰度 TM_CCOEFF_NORMED 都可以，这里为求稳也可用原始 BGR 匹配）
+        # 这里使用全彩 BGR 匹配
+        result = cv2.matchTemplate(screen_img, template, cv2.TM_CCOEFF_NORMED)
+        
+        # 3. 寻找匹配最大值以及相似度
+        threshold = 0.8
+        min_val, max_val, min_loc, max_loc = cv2.minMaxLoc(result)
+
+        if max_val >= threshold:
+            h, w = template.shape[:2]
+            center_x = max_loc[0] + w // 2
+            center_y = max_loc[1] + h // 2
+            return (center_x, center_y)
+        else:
+            raise ValueError(f"Template match failed. Max similarity {max_val:.2f} is below threshold {threshold}")
+
 
     def interactive_calibration(self, window_rect, log_callback=None):
         """

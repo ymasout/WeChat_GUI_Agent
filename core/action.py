@@ -34,12 +34,20 @@ class ActionExecutor:
         self._handle_initialized = False  # 标记窗口句柄是否已初始化（延迟初始化）
         self.is_running_checker = None
 
+        # 用户干预等待上限（秒）：超过此时长仍未静止，则放弃本次操作而非无限卡死。
+        # 0 或负数表示无上限（旧行为）。可通过 set_max_user_wait() 从配置注入。
+        self.max_user_wait = 30
+
     def set_running_checker(self, checker_func):
         """设定引擎中断状态校验函数"""
         self.is_running_checker = checker_func
 
-        # 不在初始化时获取窗口句柄，改为首次使用时获取
-        # 这样可以避免启动时的潜在问题
+    def set_max_user_wait(self, seconds):
+        """设定用户干预等待上限（秒）。<=0 表示无上限。"""
+        try:
+            self.max_user_wait = float(seconds)
+        except (TypeError, ValueError):
+            logging.warning(f"⚠️ 无效的 max_user_wait 配置: {seconds}，保持默认 {self.max_user_wait}s")
 
     def _refresh_wechat_handle(self):
         """刷新微信窗口句柄缓存"""
@@ -139,22 +147,31 @@ class ActionExecutor:
 
     def _wait_for_user_idle(self, check_interval: float = 1.0, retry_interval: float = 5.0) -> bool:
         """
-        P1 阶段增强：等待用户操作完成（鼠标静止），无限循环直到用户停止操作
+        等待用户操作完成（鼠标静止）。带有超时上限，避免无限卡死导致消息永远发不出去。
         :param check_interval: 检查间隔（秒），每次检查的间隔时间
         :param retry_interval: 重试间隔（秒），每检查一轮后的提示间隔
-        :return: True 表示用户已停止操作（总是会返回 True，除非出错）
+        :return: True 表示用户已停止操作，可继续；
+                 False 表示等待超过 self.max_user_wait 上限仍未静止，调用方应放弃本次操作。
         """
         try:
             wait_round = 0
+            elapsed = 0.0
+            has_cap = self.max_user_wait and self.max_user_wait > 0
             while True:
                 if self.is_running_checker and not self.is_running_checker():
                     raise RuntimeError("EngineStopped")
+
+                # 超时上限检查：用户持续操作超过上限则放弃本次，等下一轮巡逻再试
+                if has_cap and elapsed >= self.max_user_wait:
+                    logging.warning(f"⏱️ 安全防线：用户持续操作超过 {self.max_user_wait:.0f} 秒，放弃本次操作，等待下一轮。")
+                    return False
 
                 wait_round += 1
 
                 # 记录当前位置
                 start_position = self.mouse.position
                 time.sleep(check_interval)
+                elapsed += check_interval
 
                 # 检查鼠标是否移动
                 current_position = self.mouse.position
@@ -170,11 +187,14 @@ class ActionExecutor:
                 else:
                     # 用户仍在操作，每5秒提示一次
                     if wait_round % int(retry_interval / check_interval) == 0:
-                        logging.info(f"⏳ 安全防线：用户仍在操作（鼠标移动 {distance:.1f}px），5秒后重试...")
+                        remain = f"，最多再等 {max(0, self.max_user_wait - elapsed):.0f}s" if has_cap else ""
+                        logging.info(f"⏳ 安全防线：用户仍在操作（鼠标移动 {distance:.1f}px）{remain}...")
 
         except KeyboardInterrupt:
             # 用户主动中断（Ctrl+C）
             logging.warning("⚠️ 安全防线：用户中断等待操作")
+            raise
+        except RuntimeError:
             raise
         except Exception as e:
             logging.error(f"❌ 安全防线：等待用户空闲失败 - {e}")
@@ -213,7 +233,9 @@ class ActionExecutor:
                 if self._check_mouse_hijack():
                     logging.warning("🚨 安全防线：流式输出中检测到用户干预，等待用户操作完成...")
                     try:
-                        self._wait_for_user_idle(check_interval=1.0, retry_interval=5.0)
+                        if not self._wait_for_user_idle(check_interval=1.0, retry_interval=5.0):
+                            logging.warning("⏱️ 安全防线：用户持续操作，放弃本次流式输出。")
+                            return False
                         logging.info("✅ 安全防线：用户操作已完成，继续流式输出...")
                         # 重新记录鼠标位置作为新基准
                         self._record_mouse_position()
@@ -299,7 +321,9 @@ class ActionExecutor:
             # 再次检查是否有用户干预
             if self._check_mouse_hijack():
                 logging.warning("🚨 安全防线：点击前检测到用户干预，等待用户操作完成...")
-                self._wait_for_user_idle(check_interval=1.0, retry_interval=5.0)
+                if not self._wait_for_user_idle(check_interval=1.0, retry_interval=5.0):
+                    logging.warning("⏱️ 安全防线：用户持续操作，取消本次点击。")
+                    return
                 logging.info("✅ 安全防线：用户操作已完成，继续点击...")
         except KeyboardInterrupt:
             logging.warning("⚠️ 用户中断操作，取消点击...")
@@ -346,7 +370,9 @@ class ActionExecutor:
             # 再次检查是否有用户干预
             if self._check_mouse_hijack():
                 logging.warning("🚨 安全防线：双击前检测到用户干预，等待用户操作完成...")
-                self._wait_for_user_idle(check_interval=1.0, retry_interval=5.0)
+                if not self._wait_for_user_idle(check_interval=1.0, retry_interval=5.0):
+                    logging.warning("⏱️ 安全防线：用户持续操作，取消本次双击。")
+                    return
                 logging.info("✅ 安全防线：用户操作已完成，继续双击...")
         except KeyboardInterrupt:
             logging.warning("⚠️ 用户中断操作，取消双击...")
@@ -374,10 +400,10 @@ class ActionExecutor:
 
         self.mouse.click(Button.left, 2)
         
-    def send_message(self, text: str, auto_send: bool = True):
+    def send_message(self, text: str, auto_send: bool = True, vision_engine=None, window_rect=None, fallback_center=None):
         """
-        向当前「已处于聚焦状态」的微信输入框拟人化地输出回答。
-        升级链路设计：逐字流式粘贴（带防线校验）-> Enter 回车
+        向微信输入框拟人化地输出回答。
+        升级链路设计：视觉锚点强制定位输入框 -> 重新聚焦点击 -> 逐字流式粘贴（带防线校验）-> Enter 回车
         拟人流式输出特点：
         - 逐字粘贴模拟人类打字节奏
         - 实时防线校验（鼠标抢夺检测、焦点窗口验证）
@@ -386,6 +412,9 @@ class ActionExecutor:
 
         :param text: 要发送的消息文本
         :param auto_send: 是否自动发送，True 为自动发送，False 为只粘贴不发送（辅助模式）
+        :param vision_engine: (P3引入) 视觉引擎实例，用于特征图锚点匹配
+        :param window_rect: (P3引入) 当前微信绝对坐标rect，用于结合相对坐标或者用于截图
+        :param fallback_center: (P3引入) 当视觉匹配失败时，兜底用的静态config配置 [x, y]
         """
         if not text:
             return
@@ -393,6 +422,52 @@ class ActionExecutor:
         mode_desc = "自动发送" if auto_send else "辅助模式（仅粘贴）"
         logging.info(f"[物理执行层] 接到任务！准备进行拟人流式输出 [{mode_desc}]...")
 
+        # ================= P3 阶段：视觉锚点定位进化 =================
+        # 在准备输入前，强制通过特征找图找准真实、动态的输入框并点击聚焦
+        input_clicked = False
+        if vision_engine and window_rect:
+            try:
+                import mss
+                import numpy as np
+                with mss.mss() as sct:
+                    # 抓取当前整个微信窗口的图像，用于在其中寻找特征图案（表情图标等）
+                    monitor = {
+                        "left": window_rect["left"],
+                        "top": window_rect["top"],
+                        "width": window_rect["width"],
+                        "height": window_rect["height"]
+                    }
+                    img_bgra = np.array(sct.grab(monitor))
+
+                # 开始寻找核心锚点
+                anchor_x, anchor_y = vision_engine.find_anchor_position(img_bgra, template_path='data/templates/input_anchor.png')
+                
+                # 动态计算输入框坐标！
+                # 根据微信 UI 固定的相对距离推算，比如: 输入框中心点 = 表情图标中心点 X 轴向左偏移 100px，Y 轴向下偏移 30px
+                # 为了后续便于调优，尝试从配置读取，如果没有则用默认经验值
+                offset_x = vision_engine.config.get("anchor_to_input_offset_x", -100)
+                offset_y = vision_engine.config.get("anchor_to_input_offset_y", 30)
+
+                real_input_x = anchor_x + offset_x
+                real_input_y = anchor_y + offset_y
+
+                logging.info(f"📍 P3 视觉锚点定位成功：锚点({anchor_x},{anchor_y}) -> 动态输入框({real_input_x},{real_input_y})")
+                
+                # 开始执行点击输入框的动作重新夺回/确保焦点
+                self.click_target(window_rect["left"], window_rect["top"], real_input_x, real_input_y)
+                input_clicked = True
+                
+            except Exception as e:
+                logging.warning(f"⚠️ P3 视觉特征匹配兜底：匹配失败 ({e})，将回退使用静态坐标！")
+
+        # 兜底旧逻辑
+        if not input_clicked and fallback_center:
+            logging.info(f"📍 使用静态 config 坐标强制点击输入框：{fallback_center}")
+            self.click_target(window_rect["left"], window_rect["top"], fallback_center[0], fallback_center[1])
+            input_clicked = True
+        elif not input_clicked:
+            logging.warning("⚠️ 没有进行输入框绝对点击聚焦，存在极大的盲发错位风险！")
+        # ==========================================================
         # P1 阶段新增：重新记录鼠标位置作为基准（避免之前 click_target 的移动被误判）
         self._record_mouse_position()
 
@@ -404,7 +479,9 @@ class ActionExecutor:
         try:
             if self._check_mouse_hijack():
                 logging.warning("🚨 安全防线：检测到用户干预，等待用户操作完成...")
-                self._wait_for_user_idle(check_interval=1.0, retry_interval=5.0)
+                if not self._wait_for_user_idle(check_interval=1.0, retry_interval=5.0):
+                    logging.warning("⏱️ 安全防线：用户持续操作，取消本次发送。")
+                    return
                 logging.info("✅ 安全防线：用户操作已完成，继续发送...")
         except KeyboardInterrupt:
             logging.warning("⚠️ 用户中断操作，取消发送...")
@@ -437,7 +514,9 @@ class ActionExecutor:
         try:
             if self._check_mouse_hijack():
                 logging.warning("🚨 安全防线：发送前检测到用户干预，等待用户操作完成...")
-                self._wait_for_user_idle(check_interval=1.0, retry_interval=5.0)
+                if not self._wait_for_user_idle(check_interval=1.0, retry_interval=5.0):
+                    logging.warning("⏱️ 安全防线：用户持续操作，取消本次 Enter 发送。")
+                    return
                 logging.info("✅ 安全防线：用户操作已完成，继续发送...")
         except KeyboardInterrupt:
             logging.warning("⚠️ 用户中断操作，取消发送...")

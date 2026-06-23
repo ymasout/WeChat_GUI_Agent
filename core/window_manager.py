@@ -4,6 +4,14 @@ import pygetwindow as gw
 import pyautogui
 import logging
 
+try:
+    import win32gui
+    import win32ui
+    import numpy as np
+    _PRINTWINDOW_AVAILABLE = True
+except ImportError:
+    _PRINTWINDOW_AVAILABLE = False
+
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
 class WindowManager:
@@ -123,6 +131,75 @@ class WindowManager:
         except Exception as e:
             logging.error(f"窗口控制：最小化失败 - {e}")
             return False
+
+    def capture_window_image(self):
+        """
+        【Phase B：隐身后台抓图】
+        使用 Win32 PrintWindow(PW_RENDERFULLCONTENT) 直接抓取微信窗口的位图，
+        即使窗口被其他窗口遮挡也能获取真实内容，从而无需把微信拉到前台抢焦点。
+
+        :return: 整个微信窗口的 BGRA numpy 图像（与 mss 输出通道一致），失败返回 None。
+
+        注意：新版微信为 GPU 加速渲染，PrintWindow 在部分环境会返回纯黑图，
+        因此调用方应配合 is_image_blank() 自检，黑图时回退到 mss 截图模式。
+        """
+        if not _PRINTWINDOW_AVAILABLE:
+            return None
+        if not self.window:
+            if not self.find_window():
+                return None
+        if self.window.isMinimized:
+            # 最小化的窗口没有有效客户区，无法 PrintWindow
+            return None
+
+        hwnd = self.window._hWnd
+        try:
+            width = self.window.width
+            height = self.window.height
+            if width <= 0 or height <= 0:
+                return None
+
+            hwnd_dc = win32gui.GetWindowDC(hwnd)
+            mfc_dc = win32ui.CreateDCFromHandle(hwnd_dc)
+            save_dc = mfc_dc.CreateCompatibleDC()
+            save_bitmap = win32ui.CreateBitmap()
+            save_bitmap.CreateCompatibleBitmap(mfc_dc, width, height)
+            save_dc.SelectObject(save_bitmap)
+
+            # PW_RENDERFULLCONTENT = 0x00000002，强制渲染含 DirectComposition 的完整内容
+            result = ctypes.windll.user32.PrintWindow(hwnd, save_dc.GetSafeHdc(), 2)
+
+            bmp_info = save_bitmap.GetInfo()
+            bmp_str = save_bitmap.GetBitmapBits(True)
+            img = np.frombuffer(bmp_str, dtype=np.uint8)
+            img = img.reshape((bmp_info["bmHeight"], bmp_info["bmWidth"], 4))  # BGRA
+
+            # 清理 GDI 资源，避免句柄泄漏
+            win32gui.DeleteObject(save_bitmap.GetHandle())
+            save_dc.DeleteDC()
+            mfc_dc.DeleteDC()
+            win32gui.ReleaseDC(hwnd, hwnd_dc)
+
+            if result != 1:
+                logging.debug("窗口控制：PrintWindow 返回非成功状态，可能内容不完整")
+            return img
+        except Exception as e:
+            logging.debug(f"窗口控制：PrintWindow 后台抓图失败 - {e}")
+            return None
+
+    @staticmethod
+    def is_image_blank(img, std_threshold=8.0):
+        """
+        判断截图是否为纯黑/空图（PrintWindow 在 GPU 渲染窗口上常见的失败表现）。
+        用整图标准差衡量：标准差极低说明像素几乎全同（纯黑或纯色），判定为无效。
+        :return: True 表示图像无效（应回退到 mss）
+        """
+        if img is None or getattr(img, "size", 0) == 0:
+            return True
+        try:
+            return float(np.std(img[:, :, :3])) < std_threshold
+        except Exception:
+            return True
 
     def get_window_rect(self):
         """
