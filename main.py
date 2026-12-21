@@ -992,8 +992,8 @@ if __name__ == "__main__":
         title="WeChat.AI 控制台",
         url=f"file://{ui_path}",
         js_api=api,
-        width=360,
-        height=700,
+        width=960,
+        height=640,
         resizable=True,
         frameless=True,      # 去掉原生标题栏
         easy_drag=True        # 允许拖拽移动窗口

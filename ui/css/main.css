@@ -113,7 +113,7 @@
 
         /* ===== 顶部状态栏 - 浮动透明设计 ===== */
         .top-bar {
-            height: 56px;
+            height: 60px;
             background: transparent;
             display: flex;
             align-items: center;
@@ -123,6 +123,13 @@
             -webkit-app-region: drag;
             position: relative;
             z-index: 10;
+        }
+        /* 顶部标签栏绝对居中，不受左右两侧宽度影响 */
+        .top-bar .top-tabs {
+            position: absolute;
+            left: 50%;
+            top: 50%;
+            transform: translate(-50%, -50%);
         }
 
         /* 按钮区排除拖拽 */
@@ -612,36 +619,37 @@
             left: 2px;
         }
 
-        /* ===== 底部Tab导航 - 浮动透明设计 ===== */
-        .tab-nav {
-            height: 56px;
-            background: transparent;
-            border-top: none;
+        /* ===== 顶部横向标签栏（桌面布局，取代底部 Tab） ===== */
+        .top-tabs {
             display: flex;
-            justify-content: space-around;
             align-items: center;
-            flex-shrink: 0;
-            position: relative;
-            z-index: 10;
+            gap: 4px;
+            padding: 4px;
+            background: var(--card-bg);
+            border: 1px solid var(--card-border);
+            border-radius: var(--radius-pill);
+            box-shadow: var(--shadow-xs);
+            backdrop-filter: blur(10px);
+            -webkit-backdrop-filter: blur(10px);
+            -webkit-app-region: no-drag;
         }
         .tab-item {
             display: flex;
-            flex-direction: column;
+            flex-direction: row;
             align-items: center;
-            gap: 4px;
+            gap: 6px;
             cursor: pointer;
-            padding: 6px 16px;
-            border-radius: var(--radius);
+            padding: 7px 16px;
+            border-radius: var(--radius-pill);
             transition: all var(--transition-smooth);
             position: relative;
         }
         .tab-item:hover {
             background: var(--bg-hover);
-            transform: translateY(-1px);
         }
         .tab-item svg {
-            width: 22px;
-            height: 22px;
+            width: 17px;
+            height: 17px;
             fill: none;
             stroke: var(--text-muted);
             stroke-width: 1.8;
@@ -650,33 +658,17 @@
             transition: all var(--transition-fast);
         }
         .tab-item span {
-            font-size: 11px;
+            font-size: 13px;
             color: var(--text-muted);
             font-weight: 500;
             transition: all var(--transition-fast);
         }
         .tab-item.active {
-            background: var(--bg-active);
+            background: var(--gradient-primary);
+            box-shadow: var(--shadow-sm);
         }
-        .tab-item.active svg {
-            stroke: var(--accent-blue);
-        }
-        .tab-item.active span {
-            color: var(--accent-blue);
-            font-weight: 600;
-        }
-        /* 激活指示器 */
-        .tab-item.active::after {
-            content: '';
-            position: absolute;
-            bottom: -1px;
-            left: 50%;
-            transform: translateX(-50%);
-            width: 20px;
-            height: 2px;
-            background: var(--accent-blue);
-            border-radius: 1px;
-        }
+        .tab-item.active svg { stroke: #fff; }
+        .tab-item.active span { color: #fff; font-weight: 600; }
 
         /* ===== 其他面板 ===== */
         .panel { display: none; flex-direction: column; height: 100%; }
@@ -688,6 +680,26 @@
         .placeholder-box svg { width: 48px; height: 48px; stroke: var(--text-muted); fill: none; stroke-width: 1.2; opacity: 0.4; stroke-linecap: round; stroke-linejoin: round; }
         .placeholder-box .ph-t { font-size: 15px; font-weight: 600; color: var(--text-secondary); }
         .placeholder-box .ph-d { font-size: 12px; }
+
+        /* ===== 配置/人设双列网格（宽屏铺开，窄屏回落单列） ===== */
+        .config-grid {
+            display: grid;
+            grid-template-columns: repeat(2, 1fr);
+            gap: 16px;
+            align-items: start;
+        }
+        /* 跨满整行的卡片（如带表单的模型卡） */
+        .config-grid .span-full {
+            grid-column: 1 / -1;
+        }
+        /* 网格内卡片自身的下边距交给 grid gap，避免双重间距 */
+        .config-grid .config-card {
+            margin-bottom: 0;
+        }
+        /* 窄窗口回落单列 */
+        @media (max-width: 720px) {
+            .config-grid { grid-template-columns: 1fr; }
+        }
 
         /* ===== 配置卡片 - 浮动设计 ===== */
         .config-card {
